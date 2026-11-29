@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.rutube" name="Rutube" version="2.17.0" provider-name="community">
+<addon id="plugin.video.rutube" name="Rutube" version="2.18.1" provider-name="community">
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
   </requires>

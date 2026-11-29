@@ -57,7 +57,15 @@ SEARCH_AUTHORS_API = "https://rutube.ru/api/v3/search/authors"
 PERSON_API = "https://rutube.ru/api/video/person/{author_id}/"
 PLAYLIST_USER_API = "https://rutube.ru/api/playlist/user/{author_id}/"
 PLAYLIST_VIDEOS_API = "https://rutube.ru/api/playlist/custom/{playlist_id}/videos/"
+# Просмотр ПО ВСЕМУ Rutube в рамках одной категории (не только один канал) —
+# подсмотрено в старом плагине: там у каждого видео в контекстном меню есть
+# переход "Каталог: <категория>", который даёт намного больше контента, чем
+# каталог одного канала.
 CATEGORY_API = "https://rutube.ru/api/video/category/{category_id}/"
+# "Витрина" Rutube — та же лента готовых подборок, что и на главной странице
+# сайта ("Топ сериалов", тематические карусели и т.д.). Найдено в старом
+# стороннем аддоне: именно отсюда там гораздо более богатый и организованный
+# список сериалов, а не из каталога одного канала.
 FEED_MAIN_URL = "https://rutube.ru/pangolin/api/web/feed/new_main_page/?limit=100&sort=series_d"
 PLAY_OPTIONS_API = "https://rutube.ru/api/play/options/{video_id}/"
 
@@ -404,6 +412,7 @@ def list_search_history(kind):
 
 def list_main_menu():
     log("Открыто главное меню")
+    tv_keymap_refresh()
 
     try:
         if xbmcgui.Window(10000).getProperty(DL_PROP_ACTIVE) == "1":
@@ -1210,6 +1219,11 @@ def _with_page(url, p):
 
 # ------------------------------------------------------------- витрина (feed)
 
+def _clean_label(name):
+    """Служебную пометку Rutube «(с тортугой)» в названиях подборок не показываем."""
+    return re.sub(r"\s*\(\s*с\s+тортуг\w*\s*\)", "", str(name or ""), flags=re.IGNORECASE).strip()
+
+
 def _feed_normalize_url(url):
     """Приводит относительную ссылку ресурса витрины к полному API URL —
     та же логика нормализации, что в прообразе этой функции."""
@@ -1328,7 +1342,7 @@ def list_feed_tab(slug, feed_url):
     for res in resources:
         if res.get("id") in FEED_SKIP_RESOURCE_IDS:
             continue
-        name = res.get("name") or "Без названия"
+        name = _clean_label(res.get("name")) or "Без названия"
         url_raw = res.get("url") or ""
         if not url_raw:
             continue
@@ -1434,7 +1448,7 @@ def list_feed_resource(resource_url, title, page=None, tvstart=0):
             if tv_mode:
                 add_tv_dial_item()
             for r, target in cards:
-                name = str(r.get("title") or r.get("name") or "Без названия").replace("\n", " ").strip()
+                name = _clean_label(str(r.get("title") or r.get("name") or "Без названия").replace("\n", " ")) or "Без названия"
                 pic = r.get("picture") or r.get("picture_url") or r.get("thumbnail_url") or ""
                 pic = pic if isinstance(pic, str) else ""
                 if target.startswith("/"):
@@ -1501,7 +1515,7 @@ def list_feed_resource(resource_url, title, page=None, tvstart=0):
             title, len(results), bool(next_url)))
         for item in results:
             obj = item.get("object") or {}
-            name = obj.get("name") or "Без названия"
+            name = _clean_label(obj.get("name")) or "Без названия"
             content_url = obj.get("content")
             if not content_url:
                 continue
@@ -2335,6 +2349,7 @@ TV_PROP_CACHE = "rutube.tv.channels"
 TV_PROP_BUF = "rutube.tv.buf"
 TV_PROP_TOKEN = "rutube.tv.token"
 TV_PROP_ZAP = "rutube.tv.zap"
+TV_PROP_LISTPATH = "rutube.tv.listpath"
 TV_CUSTOM_FILE = "tv_custom.json"
 TV_DIGIT_TIMEOUT = 1.8        # секунд ожидания следующей цифры, как на телевизоре
 TV_KEYMAP_NAME = "rutube_tv_digits.xml"
@@ -2383,7 +2398,16 @@ def _is_tv_list(items, title):
     return live >= 1 and bool(re.search(r"эфир|телеканал|тв[- ]канал", str(title), re.IGNORECASE))
 
 
+def _tv_mark_list():
+    """Запоминаем путь открытого списка каналов — только в нём цифры работают из списка."""
+    try:
+        xbmcgui.Window(10000).setProperty(TV_PROP_LISTPATH, sys.argv[0] + sys.argv[2])
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def add_tv_dial_item():
+    _tv_mark_list()
     li = xbmcgui.ListItem(label="Набрать номер канала…")
     li.setArt({"icon": "DefaultAddonsSearch.png"})
     xbmcplugin.addDirectoryItem(ADDON_HANDLE, get_url(action="tv_dial"), li, True)
@@ -2438,12 +2462,22 @@ def tv_dial():
     xbmcplugin.endOfDirectory(ADDON_HANDLE, succeeded=False)
 
 
-def tv_digit(d):
+def tv_digit(d, where=None):
     """Нажатие цифры (из keymap): копим номер и переключаем канал после паузы
     TV_DIGIT_TIMEOUT или сразу, если набраны все цифры максимального номера."""
     if d is None or not str(d).isdigit():
         return
     win = xbmcgui.Window(10000)
+    if where == "list":
+        # цифра нажата в окне со списком: реагируем в списках этого аддона (включая его главное меню)
+        cur = xbmc.getInfoLabel("Container.FolderPath")
+        log("tv_digit: d={0}, список; текущий путь={1}".format(d, cur), xbmc.LOGWARNING)
+        if not cur.startswith("plugin://{0}/".format(ADDON.getAddonInfo("id"))):
+            return
+    elif where == "home":
+        log("tv_digit: d={0}, домашний экран".format(d), xbmc.LOGWARNING)
+    else:
+        log("tv_digit: d={0}, во время просмотра".format(d), xbmc.LOGWARNING)
     now = time.time()
     token = "{0:.6f}".format(now)
     buf = win.getProperty(TV_PROP_BUF)
@@ -2472,13 +2506,41 @@ def _tv_keymap_path():
 def _tv_keymap_xml():
     from xml.sax.saxutils import escape
     names = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
-    def section(prefix):
+
+    def section(prefix, where):
+        extra = "&w={0}".format(where) if where else ""
         return "\n".join(
-            "      <{0}{1}>{2}</{0}{1}>".format(prefix, nm, escape("RunPlugin(plugin://{0}/?action=tv_digit&d={1})".format(
-                ADDON.getAddonInfo("id"), i))) for i, nm in enumerate(names))
-    return ("<keymap>\n  <FullscreenVideo>\n    <keyboard>\n" + section("") + "\n"
-            + section("numpad") + "\n    </keyboard>\n    <remote>\n" + section("") + "\n"
-            "    </remote>\n  </FullscreenVideo>\n</keymap>\n")
+            "      <{0}{1}>{2}</{0}{1}>".format(prefix, nm, escape(
+                "RunPlugin(plugin://{0}/?action=tv_digit&d={1}{2})".format(ADDON.getAddonInfo("id"), i, extra)))
+            for i, nm in enumerate(names))
+
+    def window(tag, where):
+        return ("  <{0}>\n    <keyboard>\n".format(tag) + section("", where) + "\n" + section("numpad", where)
+                + "\n    </keyboard>\n    <remote>\n" + section("", where) + "\n    </remote>\n  </{0}>\n".format(tag))
+
+    # Имена окон должны быть известны Kodi: MyVideoNav/MyVideoFiles он отвергает
+    # ("Window Translator: Can't find window ..."), поэтому Videos/VideoLibrary (списки
+    # видео и дополнений), Home (домашний экран) и FullscreenVideo (просмотр).
+    return ("<keymap>\n" + window("FullscreenVideo", None) + window("Home", "home")
+            + window("Videos", "list") + window("VideoLibrary", "list") + "</keymap>\n")
+
+
+def tv_keymap_refresh():
+    """Если раскладка включена, но устарела (после обновления аддона) — обновляем её сама."""
+    try:
+        path = _tv_keymap_path()
+        if xbmcvfs.exists(path):
+            f = xbmcvfs.File(path)
+            try:
+                current = f.read()
+            finally:
+                f.close()
+            if current != _tv_keymap_xml():
+                _write_text(path, _tv_keymap_xml())
+                xbmc.executebuiltin("Action(reloadkeymaps)")
+                log("tv: раскладка цифровых кнопок обновлена")
+    except Exception as e:  # noqa: BLE001
+        log("tv: не удалось обновить раскладку: {0}".format(e))
 
 
 def tv_keys_toggle():
@@ -2492,13 +2554,15 @@ def tv_keys_toggle():
         xbmcgui.Dialog().ok("ТВ: цифровые кнопки", "Отключено: файл раскладки удалён.")
     elif xbmcgui.Dialog().yesno(
             "ТВ: цифровые кнопки",
-            "Во время просмотра цифры будут переключать каналы по номерам из последнего открытого списка "
-            "«ТВ-каналы»/«Популярные эфиры» (набор: 1, 2 → канал 12, пауза около 2 с). "
-            "Будет создан файл {0}. Включить?".format(TV_KEYMAP_NAME)):
+            "Цифры будут переключать каналы: во время просмотра и в открытом списке каналов "
+            "(набор: 1, 2 → канал 12, пауза около 2 с). Используются ваши номера («Мои каналы ТВ»), "
+            "а если их нет — номера по порядку списка. В остальных видео-списках цифры перестанут "
+            "прыгать по буквам, пока кнопки включены. Будет создан файл {0}. Включить?".format(TV_KEYMAP_NAME)):
         _write_text(path, _tv_keymap_xml())
         xbmc.executebuiltin("Action(reloadkeymaps)")
-        xbmcgui.Dialog().ok("ТВ: цифровые кнопки", "Включено. Откройте список каналов, запустите любой канал и "
-                            "набирайте номер на цифровых кнопках. Выключить — тем же пунктом меню.")
+        xbmcgui.Dialog().ok("ТВ: цифровые кнопки", "Включено. Откройте список каналов (например, «Мои каналы ТВ») "
+                            "и набирайте номер на цифровых кнопках — в списке или во время просмотра. "
+                            "Выключить — тем же пунктом меню.")
     xbmcplugin.endOfDirectory(ADDON_HANDLE, succeeded=False)
 
 
@@ -2579,6 +2643,7 @@ def tv_reset():
 def tv_my_channels():
     """Главное меню → «Мои каналы ТВ»: список назначенных номеров."""
     mine = tv_custom_load()
+    _tv_mark_list()
     if not mine:
         xbmcgui.Dialog().ok(
             "Мои каналы ТВ",
@@ -3589,7 +3654,7 @@ def router(paramstring):
     elif action == "tv_dial":
         tv_dial()
     elif action == "tv_digit":
-        tv_digit(params.get("d"))
+        tv_digit(params.get("d"), params.get("w"))
     elif action == "tv_keys_toggle":
         tv_keys_toggle()
     elif action == "diag":
