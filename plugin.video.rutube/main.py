@@ -23,6 +23,7 @@ Rutube не предоставляет официального API для ст�
 import sys
 import json
 import re
+import difflib
 import os
 import shutil
 import time
@@ -425,6 +426,14 @@ def list_main_menu():
     li = xbmcgui.ListItem(label="Витрина Rutube (топ сериалов, подборки)")
     li.setArt({"icon": "DefaultAddonsUpdates.png"})
     xbmcplugin.addDirectoryItem(ADDON_HANDLE, get_url(action="feed_tabs"), li, True)
+
+    li = xbmcgui.ListItem(label="Дубли в медиатеке: найти и убрать")
+    li.setArt({"icon": "DefaultTVShows.png"})
+    xbmcplugin.addDirectoryItem(ADDON_HANDLE, get_url(action="library_dups"), li, True)
+
+    li = xbmcgui.ListItem(label="Локальные сериалы: подготовить для медиатеки (NFO)")
+    li.setArt({"icon": "DefaultTVShows.png"})
+    xbmcplugin.addDirectoryItem(ADDON_HANDLE, get_url(action="local_prepare"), li, True)
 
     li = xbmcgui.ListItem(label="Мои каналы ТВ (свои номера)")
     li.setArt({"icon": "DefaultTVShows.png"})
@@ -2522,7 +2531,7 @@ def _tv_keymap_xml():
     # ("Window Translator: Can't find window ..."), поэтому Videos/VideoLibrary (списки
     # видео и дополнений), Home (домашний экран) и FullscreenVideo (просмотр).
     return ("<keymap>\n" + window("FullscreenVideo", None) + window("Home", "home")
-            + window("Videos", "list") + window("VideoLibrary", "list") + "</keymap>\n")
+            + window("Videos", "list") + "</keymap>\n")
 
 
 def tv_keymap_refresh():
@@ -2702,7 +2711,8 @@ def _library_collect(kind, params):
     """[(item, подсказка_сезона)] для выбранного сериала — теми же способами, что при открытии."""
     entries = []
     if kind == "playlist":
-        entries = [(it, None) for it in _all_playlist_items(params.get("id"))]
+        hint = playlist_season_number(params.get("name")) or None   # «Шоу - сезон 2» -> сезон 2
+        entries = [(it, hint) for it in _all_playlist_items(params.get("id"))]
     elif kind == "series":
         author_id, key = params.get("author_id"), params.get("series")
         matched = find_matching_playlists(author_id, key)
@@ -2736,6 +2746,390 @@ def _library_source_registered(folder):
     return False
 
 
+LIB_META = "rutube_export.json"
+VIDEO_EXT = (".mkv", ".mp4", ".avi", ".ts", ".m4v", ".mov", ".wmv", ".mpg", ".mpeg")
+RELEASE_CUT_RE = re.compile(
+    r"(?i)\b(?:S\d{1,2}(?:E\d{1,3})?|Season\s*\d+|\d{3,4}p|WEB[- ]?(?:DL|Rip)|HDTV|Blu[- ]?Ray|BDRip|NF|AMZN|DSNP|HMAX|[hx]\s?26[45]|HEVC)\b")
+
+
+def _clean_local_title(folder_name):
+    """'I.Will.Find.You.S01.1080p.NF.WEB-DL.H.264-EniaHD' -> ('I Will Find You', None);
+    'Lioness.2026.S03.WEB-DL' -> ('Lioness', '2026')."""
+    t = re.sub(r"[._]+", " ", str(folder_name or ""))
+    m = RELEASE_CUT_RE.search(t)
+    head = t[:m.start()] if m and m.start() > 1 else t
+    year = None
+    ym = re.search(r"\s((?:19|20)\d{2})\s*$", head)
+    if ym:
+        year, head = ym.group(1), head[:ym.start()]
+    head = re.sub(r"[\s\-–—(,\[]+$", "", head.strip())
+    return (head or str(folder_name)), year
+
+
+def _local_episode_files(folder):
+    """[(путь_без_расширения, сезон, серия)] из видеофайлов папки и её подпапок (Season NN)."""
+    out = []
+    try:
+        dirs, files = xbmcvfs.listdir(folder)
+    except Exception:  # noqa: BLE001
+        return out
+    levels = [(folder, files)]
+    for d in dirs:
+        # только подпапки сезонов; подпапки-сериалы (папка со многими сериалами) не трогаем
+        if not re.match(r"(?i)^(season|сезон|series|s)[\s._-]*\d+|^specials?$|^спецвыпуски?$", d.strip()):
+            continue
+        try:
+            _d, fs = xbmcvfs.listdir(_jp(folder, d))
+            levels.append((_jp(folder, d), fs))
+        except Exception:  # noqa: BLE001
+            pass
+    for base, names in levels:
+        for n in names:
+            if not n.lower().endswith(VIDEO_EXT):
+                continue
+            m = re.search(r"(?i)S(\d{1,2})[ ._-]?E(\d{1,3})", n) or re.search(r"(?i)(?<!\d)(\d{1,2})x(\d{2,3})(?!\d)", n)
+            if m:
+                out.append((_jp(base, os.path.splitext(n)[0]), int(m.group(1)), int(m.group(2))))
+    return out
+
+
+def _prepare_local_series(folder):
+    """Создаёт tvshow.nfo и .nfo на серии (если их нет). -> (серий, пропущено) или None."""
+    eps = _local_episode_files(folder)
+    if not eps:
+        return None
+    title, year = _clean_local_title(os.path.basename(_fwd(folder)))
+    if not xbmcvfs.exists(_jp(folder, "tvshow.nfo")):
+        _write_text(_jp(folder, "tvshow.nfo"),
+                    '<?xml version="1.0" encoding="UTF-8"?>\n<tvshow>\n  <title>{0}</title>\n{1}</tvshow>\n'.format(
+                        _xml(title), "  <year>{0}</year>\n".format(year) if year else ""))
+    made = 0
+    for stem, season, ep in eps:
+        if not xbmcvfs.exists(stem + ".nfo"):
+            _write_text(stem + ".nfo",
+                        '<?xml version="1.0" encoding="UTF-8"?>\n<episodedetails>\n  <title>Серия {0}</title>\n'
+                        '  <season>{1}</season>\n  <episode>{0}</episode>\n</episodedetails>\n'.format(ep, season))
+            made += 1
+    return len(eps), made
+
+
+def local_prepare():
+    """Главное меню → «Локальные сериалы: подготовить для медиатеки». Выбранная папка — это
+    либо один сериал, либо папка со многими сериалами (каждый в своей подпапке)."""
+    folder = xbmcgui.Dialog().browseSingle(0, "Папка с локальным сериалом или со многими сериалами", "files")
+    if folder:
+        folders = []
+        if _local_episode_files(folder):
+            folders = [folder]
+        else:
+            try:
+                dirs, _f = xbmcvfs.listdir(folder)
+            except Exception:  # noqa: BLE001
+                dirs = []
+            folders = [_jp(folder, d) for d in dirs]
+        shows = eps_total = new_nfo = 0
+        for f in folders:
+            r = _prepare_local_series(f)
+            if r:
+                shows += 1
+                eps_total += r[0]
+                new_nfo += r[1]
+        log("local_prepare: {0}: сериалов {1}, серий {2}, новых .nfo {3}".format(folder, shows, eps_total, new_nfo))
+        if not shows:
+            xbmcgui.Dialog().ok("Локальные сериалы", "Не найдено видеофайлов с номерами серий вида S01E05 (или 1x05).")
+        else:
+            xbmcgui.Dialog().ok(
+                "Готово: сериалов {0}, серий {1}".format(shows, eps_total),
+                "Созданы tvshow.nfo и .nfo на серии (названия взяты из имён папок). В Kodi: Видео → Файлы → ваш источник → "
+                "«Изменить тип содержимого» → ТВ-шоу, источник сведений «Local information only», "
+                "«Исключить путь из обновлений» — ВЫКЛ, «Папка содержит отдельный сериал» — ВКЛ только для папки "
+                "одного сериала → «Сканировать содержимое».")
+            xbmc.executebuiltin('UpdateLibrary(video,"{0}")'.format(folder))
+    xbmcplugin.endOfDirectory(ADDON_HANDLE, succeeded=False)
+
+
+def _norm_show(name):
+    """Название для сравнения: без регистра, года в скобках, знаков препинания; ё = е."""
+    t = str(name or "").lower().replace("ё", "е")
+    t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", t)
+    return re.sub(r"[^\w]+", " ", t).strip()
+
+
+def _same_show(a, b):
+    """Один и тот же сериал? Точное совпадение, одно название целиком внутри другого
+    («Закон и порядок Торонто» ⊂ «Закон и порядок Торонто Преступный умысел») или
+    очень похожие строки. Вопрос всё равно задаётся пользователю, поэтому лучше лишний раз спросить."""
+    na, nb = _norm_show(a), _norm_show(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    short, long_ = sorted((na, nb), key=len)
+    if len(short) >= 5 and (" " + short + " ") in (" " + long_ + " "):
+        return True
+    return difflib.SequenceMatcher(None, na, nb).ratio() >= 0.85
+
+
+def _series_folder_name(name):
+    """Название папки сериала: без «- сезон N» и «(сериал, 2024)», но с годом: «Шоу (2024)»."""
+    raw = str(name or "")
+    year = re.search(r"\((?:[^()]*?)((?:19|20)\d{2})[^()]*\)\s*$", raw)
+    t = PLAYLIST_TITLE_SUFFIX_RE.sub("", raw).strip()
+    t = PLAYLIST_SEASON_TAIL_RE.sub("", t).strip() or raw.strip()
+    return "{0} ({1})".format(t, year.group(1)) if year else t
+
+
+def _fwd(path):
+    return str(path or "").replace("\\", "/").rstrip("/")
+
+
+def _rpc(method, params):
+    try:
+        resp = json.loads(xbmc.executeJSONRPC(json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": method, "params": params})))
+        return resp.get("result") or {}
+    except Exception as e:  # noqa: BLE001
+        log("library: JSON-RPC {0}: {1}".format(method, e))
+        return {}
+
+
+def _read_meta(folder):
+    path = _jp(folder, LIB_META)
+    try:
+        if xbmcvfs.exists(path):
+            f = xbmcvfs.File(path)
+            try:
+                return json.loads(f.read() or "{}")
+            finally:
+                f.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _folder_episodes(folder):
+    """{(сезон, серия)} по файлам .strm в папках Season NN."""
+    eps = set()
+    try:
+        dirs, _files = xbmcvfs.listdir(folder)
+    except Exception:  # noqa: BLE001
+        return eps
+    for d in dirs:
+        if not re.match(r"(?i)season", d):
+            continue
+        try:
+            _d, files = xbmcvfs.listdir(_jp(folder, d))
+        except Exception:  # noqa: BLE001
+            continue
+        for f in files:
+            m = re.search(r"(?i)S(\d+)E(\d+)", f)
+            if m and f.lower().endswith(".strm"):
+                eps.add((int(m.group(1)), int(m.group(2))))
+    return eps
+
+
+def _find_existing_show(root, name):
+    """Есть ли уже сериал с таким названием в медиатеке Kodi или в папке экспорта.
+    -> {title, path, tvshowid, eps, ours, meta} или None."""
+    key = _norm_show(name)
+    if not key:
+        return None
+    root_n = _fwd(xbmcvfs.translatePath(root)).lower()
+    found = None
+    lib_shows = _rpc("VideoLibrary.GetTVShows", {"properties": ["title", "originaltitle", "file"]}).get("tvshows", [])
+    log("library: проверка дубля для '{0}': в медиатеке сериалов {1}".format(name, len(lib_shows)), xbmc.LOGWARNING)
+    for sh in lib_shows:
+        if _same_show(name, sh.get("title")) or _same_show(name, sh.get("originaltitle")):
+            eps = {(e.get("season"), e.get("episode")) for e in _rpc(
+                "VideoLibrary.GetEpisodes", {"tvshowid": sh["tvshowid"], "properties": ["season", "episode"]}
+            ).get("episodes", [])}
+            path = sh.get("file") or ""
+            found = {"title": sh.get("title"), "path": path, "tvshowid": sh["tvshowid"], "eps": eps,
+                     "ours": _fwd(path).lower().startswith(root_n + "/")}
+            break
+    if not found:                       # ещё не просканированная папка экспорта
+        try:
+            dirs, _files = xbmcvfs.listdir(root)
+        except Exception:  # noqa: BLE001
+            dirs = []
+        for d in dirs:
+            if _same_show(name, d):
+                found = {"title": d, "path": _jp(root, d), "tvshowid": None, "ours": True,
+                         "eps": _folder_episodes(_jp(root, d))}
+                break
+    if found and found["ours"]:
+        found["eps"] = set(found["eps"]) | _folder_episodes(found["path"])
+        found["meta"] = _read_meta(found["path"])
+    return found
+
+
+def _ask_duplicate(found, new_keys, new_channel):
+    """Сериал уже в медиатеке: показываем сравнение и просим выбрать.
+    -> "keep" | "replace" | "topup" | "force"."""
+    old = found["eps"]
+    old_channel = (found.get("meta") or {}).get("channel")
+    fmt = lambda keys: ", ".join("S{0:02d}E{1:02d}".format(*k) for k in sorted(keys)[:6]) + ("…" if len(keys) > 6 else "")
+    lines = ["«{0}» уже есть в медиатеке{1}.".format(
+                found["title"], " (канал: {0})".format(old_channel) if old_channel else ""),
+             "В медиатеке: {0} сер. Найдено сейчас: {1} сер.{2}".format(
+                len(old), len(new_keys), " (канал: {0})".format(new_channel) if new_channel else "")]
+    if new_keys - old:
+        lines.append("Нет в медиатеке: " + fmt(new_keys - old))
+    if old - new_keys:
+        lines.append("Есть только в медиатеке: " + fmt(old - new_keys))
+    heading = "Сериал уже в медиатеке"
+    if found["ours"]:
+        lines.append("«Заменить» сбросит отметки просмотра; «Докомплектовать» их сохранит.")
+    if not found["ours"]:
+        lines.append("Это не экспорт аддона (например, локальные файлы): заменять его я не буду.")
+        ok = xbmcgui.Dialog().yesno(heading, "\n".join(lines), nolabel="Оставить исходный",
+                                    yeslabel="Добавить всё равно")
+        return "force" if ok else "keep"
+    res = xbmcgui.Dialog().yesnocustom(heading, "\n".join(lines), customlabel="Докомплектовать",
+                                       nolabel="Оставить исходный", yeslabel="Заменить новым")
+    return {1: "replace", 2: "topup"}.get(res, "keep")
+
+
+def _walk_tree(folder):
+    files, dirs = [], []
+    try:
+        subdirs, names = xbmcvfs.listdir(folder)
+    except Exception:  # noqa: BLE001
+        return files, dirs
+    for n in names:
+        files.append(_jp(folder, n))
+    for d in subdirs:
+        f2, d2 = _walk_tree(_jp(folder, d))
+        files += f2
+        dirs += d2 + [_jp(folder, d)]
+    return files, dirs
+
+
+def _remove_our_show(found):
+    """Удаляет прежний экспорт аддона (.strm/.nfo/.json — это лишь ссылки) и запись о нём
+    в медиатеке. Если в папке есть что-то ещё — ничего не трогает."""
+    files, dirs = _walk_tree(found["path"])
+    if any(not f.lower().endswith((".strm", ".nfo", ".json")) for f in files):
+        return False
+    for f in files:
+        xbmcvfs.delete(f)
+    for d in dirs:
+        xbmcvfs.rmdir(d)
+    xbmcvfs.rmdir(found["path"])
+    if found.get("tvshowid"):
+        _rpc("VideoLibrary.RemoveTVShow", {"tvshowid": found["tvshowid"]})
+    return True
+
+
+def _dup_groups(shows):
+    """Группы одинаковых сериалов в медиатеке: общий uniqueid (TMDb/IMDb/TVDB) либо похожие
+    названия (и год, если он известен у обоих, различается не больше чем на 1)."""
+    n = len(shows)
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def ids(sh):
+        u = sh.get("uniqueid") or {}
+        return {(k, str(v)) for k, v in u.items() if v} if isinstance(u, dict) else set()
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, b = shows[i], shows[j]
+            same = bool(ids(a) & ids(b))
+            if not same:
+                ya, yb = a.get("year") or 0, b.get("year") or 0
+                if (not ya or not yb or abs(ya - yb) <= 1) and any(
+                        _same_show(x, y) for x in (a.get("title"), a.get("originaltitle"))
+                        for y in (b.get("title"), b.get("originaltitle"))):
+                    same = True
+            if same:
+                parent[find(i)] = find(j)
+    clusters = {}
+    for i in range(n):
+        clusters.setdefault(find(i), []).append(shows[i])
+    return [g for g in clusters.values() if len(g) > 1]
+
+
+def _show_episode_state(tvshowid):
+    """{(сезон, серия): (episodeid, playcount)} для сериала из медиатеки."""
+    res = _rpc("VideoLibrary.GetEpisodes", {"tvshowid": tvshowid, "properties": ["season", "episode", "playcount"]})
+    return {(e.get("season"), e.get("episode")): (e.get("episodeid"), e.get("playcount") or 0)
+            for e in res.get("episodes", [])}
+
+
+def _merge_watched(keep, others):
+    """Серии, просмотренные в удаляемых вариантах, отмечаем просмотренными в оставляемом."""
+    mine = _show_episode_state(keep["tvshowid"])
+    moved = 0
+    for o in others:
+        for key, (_eid, pc) in _show_episode_state(o["tvshowid"]).items():
+            if pc > 0 and key in mine and mine[key][1] == 0:
+                _rpc("VideoLibrary.SetEpisodeDetails", {"episodeid": mine[key][0], "playcount": pc})
+                mine[key] = (mine[key][0], pc)
+                moved += 1
+    return moved
+
+
+def library_dups():
+    """Главное меню → «Дубли в медиатеке»: находит одинаковые сериалы, даёт выбрать, какой
+    оставить, и удаляет остальные, если они созданы этим плагином (.strm — лишь ссылки)."""
+    shows = _rpc("VideoLibrary.GetTVShows", {"properties": [
+        "title", "originaltitle", "file", "year", "episode", "watchedepisodes", "uniqueid"]}).get("tvshows", [])
+    root_n = _fwd(xbmcvfs.translatePath(ADDON.getSetting("library_dir") or "")).lower()
+    for sh in shows:
+        sh["ours"] = bool(root_n) and _fwd(sh.get("file")).lower().startswith(root_n + "/")
+        sh["path"] = sh.get("file") or ""
+    groups = _dup_groups(shows)
+    log("library_dups: сериалов {0}, групп дублей {1}".format(len(shows), len(groups)), xbmc.LOGWARNING)
+    if not shows:
+        xbmcgui.Dialog().ok("Дубли в медиатеке", "Медиатека пуста или недоступна.")
+    elif not groups:
+        xbmcgui.Dialog().ok("Дубли в медиатеке", "Дублей не найдено (проверено сериалов: {0}).".format(len(shows)))
+    while groups:
+        labels = ["«{0}» — вариантов: {1} (серий: {2})".format(
+            g[0].get("title"), len(g), " / ".join(str(x.get("episode")) for x in g)) for g in groups]
+        i = xbmcgui.Dialog().select("Дубли в медиатеке: {0}".format(len(groups)), labels)
+        if i < 0:
+            break
+        if _resolve_dup_group(groups[i]):
+            groups.pop(i)
+    xbmcplugin.endOfDirectory(ADDON_HANDLE, succeeded=False)
+
+
+def _resolve_dup_group(group):
+    labels = ["{0}{1} | серий {2}, просмотрено {3} | {4} | {5}".format(
+        sh.get("title"), " ({0})".format(sh["year"]) if sh.get("year") else "", sh.get("episode"),
+        sh.get("watchedepisodes"), "/".join(_fwd(sh["path"]).split("/")[-2:]),
+        "экспорт плагина" if sh["ours"] else "не из плагина") for sh in group]
+    i = xbmcgui.Dialog().select("Какой оставить? Остальные будут удалены", labels)
+    if i < 0:
+        return False
+    keep, others = group[i], [sh for sh in group if sh is not group[i]]
+    removable = [o for o in others if o["ours"]]
+    skipped = [o for o in others if not o["ours"]]
+    if not removable:
+        xbmcgui.Dialog().ok("Удалять нечего", "Остальные варианты созданы не плагином (например, локальные файлы). "
+                            "Их я не удаляю — уберите вручную в Kodi.")
+        return False
+    msg = "Оставить: {0} ({1} сер.)\nУдалить: {2}\nОтметки просмотра из удаляемых перенесутся в оставляемый.".format(
+        keep.get("title"), keep.get("episode"), ", ".join("{0} ({1} сер.)".format(o.get("title"), o.get("episode")) for o in removable))
+    if skipped:
+        msg += "\nНе трогаю (не из плагина): " + ", ".join(o.get("title") for o in skipped)
+    if not xbmcgui.Dialog().yesno("Удалить дубли?", msg, nolabel="Отмена", yeslabel="Удалить"):
+        return False
+    moved = _merge_watched(keep, removable)
+    failed = [o["title"] for o in removable if not _remove_our_show(o)]
+    notify_info("Дубли удалены: {0}; отметок просмотра перенесено: {1}".format(len(removable) - len(failed), moved))
+    if failed:
+        xbmcgui.Dialog().ok("Не всё удалено", "В папках есть файлы не плагина, их я не трогаю: " + ", ".join(failed))
+    return not skipped and not failed
+
+
 def library_add(kind, name, params):
     """Экспорт ОДНОГО выбранного сериала в папку медиатеки: .strm на каждую серию
     (ссылка на воспроизведение через этот аддон) и, по настройке, .nfo с данными Rutube.
@@ -2743,7 +3137,7 @@ def library_add(kind, name, params):
     root = _lib_dir()
     if not root:
         return
-    series = _sanitize_filename(name or "Сериал")
+    series = _sanitize_filename(_series_folder_name(name) or "Сериал")
     bg = None
     try:
         bg = xbmcgui.DialogProgressBG()
@@ -2771,10 +3165,31 @@ def library_add(kind, name, params):
         xbmcgui.Dialog().ok("Медиатека", "Не найдено серий с номерами в названиях — экспортировать нечего.")
         return
 
-    use_nfo = _setting_int("library_meta") == 0
-    series_dir = _jp(root, series)
-    xbmcvfs.mkdirs(series_dir)
     first = episodes[sorted(episodes)[0]]
+    channel = (first.get("author") or {}).get("name") if isinstance(first.get("author"), dict) else ""
+    mode, series_dir = "new", None
+    found = _find_existing_show(root, series)
+    if found:
+        meta_channel = (found.get("meta") or {}).get("channel")
+        if found["ours"] and meta_channel and channel and meta_channel == channel:
+            mode = "topup"            # тот же источник — просто добавляем новые серии
+        else:
+            mode = _ask_duplicate(found, set(episodes), channel)
+        log("library: '{0}' уже есть ({1}); выбрано: {2}".format(series, found["title"], mode))
+        if mode == "keep":
+            notify_info("Оставлен исходный сериал «{0}»".format(found["title"]))
+            return
+        if mode == "replace":
+            if not _remove_our_show(found):
+                xbmcgui.Dialog().ok("Заменить нельзя", "В папке прежнего сериала есть файлы, которые создал не "
+                                    "аддон. Я их не трогаю — выберите «Докомплектовать» или удалите папку вручную.")
+                return
+        elif mode == "topup":
+            series_dir = _fwd(found["path"])
+            series = os.path.basename(series_dir) or series
+    use_nfo = _setting_int("library_meta") == 0
+    series_dir = series_dir or _jp(root, series)
+    xbmcvfs.mkdirs(series_dir)
     if use_nfo and not xbmcvfs.exists(_jp(series_dir, "tvshow.nfo")):
         _write_text(_jp(series_dir, "tvshow.nfo"),
                     '<?xml version="1.0" encoding="UTF-8"?>\n<tvshow>\n  <title>{0}</title>\n'
@@ -2799,6 +3214,9 @@ def library_add(kind, name, params):
                             _xml(it.get("description")), int((it.get("duration") or 0) // 60),
                             _xml(str(it.get("publication_ts") or "")[:10]), _xml(it.get("thumbnail_url"))))
         added += 1
+    if not xbmcvfs.exists(_jp(series_dir, LIB_META)):
+        _write_text(_jp(series_dir, LIB_META), json.dumps(
+            {"series": series, "channel": channel, "kind": kind}, ensure_ascii=False))
     log("library: '{0}': всего серий {1}, добавлено {2}, без номера {3}".format(
         series, len(episodes), added, skipped))
     notify_info("{0}: добавлено серий {1} из {2}".format(series, added, len(episodes)))
@@ -3562,6 +3980,10 @@ def router(paramstring):
 
     if action is None:
         list_main_menu()
+    elif action == "library_dups":
+        library_dups()
+    elif action == "local_prepare":
+        local_prepare()
     elif action == "library_add":
         library_add(params.get("kind"), params.get("name"), params)
     elif action == "comments":
